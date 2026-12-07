@@ -28,7 +28,7 @@ def build():
                     "-Wl,--version-script=" + str(shared / "exports.map"), "-Wl,--build-id=none",
                     "-Wl,-z,noexecstack", "-Wl,-init,init,-fini,fini", "-o", str(elf)], check=True)
     image = bytearray(convert(elf.read_bytes()))
-    image[64:96] = b"GU.QuestBatchClear.1.0".ljust(32, b"\0")
+    image[64:96] = b"GU.QuestBatchClear.1.1".ljust(32, b"\0")
     path = output / "romfs/nativeNX/plugins/quest_batch_clear.nro"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)

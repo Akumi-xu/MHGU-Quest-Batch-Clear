@@ -22,7 +22,10 @@ extern int snprintf(char *,unsigned,const char *,...);
 
 enum { QUEST=0x188ad90, SELECTOR=0x188ae38, SAVE=0x1897f78, PROGRESS=0x18979f0,
        GUI=0x1899458, BOX=0x1858438, PAD=0x188c670, A=0x2000,B=0x4000,Y=0x8000,
-       CAPACITY=2048, PAGE_ROWS=8 };
+       CLEAR_BITS=1068, SET_BITS=0xc70, SET_NEW_BITS=0xc80, SET_NOTICE_BITS=0xc90,
+       CAPACITY=2048, PAGE_ROWS=8, NO_SET=255 };
+typedef struct { W id; uint8_t sets[4], protection; } QuestProgress;
+#include "progression.inc"
 static W base,owner,queue[CAPACITY];
 static unsigned count,done;
 static bool ready;
@@ -55,9 +58,56 @@ static bool picking(W ui) {
 static W record(W id) {
     return FUNC(0x3b9fd4)(GLOBAL(SELECTOR),id,0,0);
 }
-static bool known(W id) {
-    W save=GLOBAL(SAVE), index=id && save ? FUNC(0x526a38)(save+1068,id,0,0) : 0;
-    return index && index<CAPACITY;
+static unsigned progress_index(W save,W id) {
+    W index=id && save ? FUNC(0x526a38)(save+CLEAR_BITS,id,0,0) : 0;
+    return index && index<sizeof(progression)/sizeof(*progression) && progression[index].id==id ? index : 0;
+}
+
+static bool get_bit(W save,unsigned offset,unsigned index) {
+    return (U8(save,offset+index/8) & (1u<<(index%8)))!=0;
+}
+static void put_bit(W save,unsigned offset,unsigned index) {
+    U8(save,offset+index/8)|=1u<<(index%8);
+}
+static bool unlock_set(unsigned set) { return set==48 || set==99; }
+static bool set_complete(W save,unsigned set,unsigned candidate,bool include_queue) {
+    for (unsigned i=1;i<sizeof(progression)/sizeof(*progression);i++) {
+        const QuestProgress *member=&progression[i];
+        if (!member->id || i==candidate || get_bit(save,CLEAR_BITS,i)) continue;
+        for (unsigned j=0;j<sizeof(member->sets) && member->sets[j]!=NO_SET;j++)
+            if (member->sets[j]==set && (!include_queue || selected(member->id)<0)) return false;
+    }
+    return true;
+}
+static const char *protection(W save,unsigned index,bool include_queue) {
+    if (!index) return "任务进度资料不可用，请正常承接并结算";
+    const QuestProgress *quest=&progression[index];
+    switch (quest->protection) {
+        case 1: return "剧情、关键或紧急任务，请正常承接并结算";
+        case 2: return "村民委托任务，请正常承接并结算后交付委托";
+        case 3: return "此任务涉及解锁或轮换，请正常承接并结算";
+        case 4: return "特殊任务，请正常承接并结算";
+    }
+    if (!get_bit(save,CLEAR_BITS,index)) {
+        for (unsigned j=0;j<sizeof(quest->sets) && quest->sets[j]!=NO_SET;j++) {
+            unsigned set=quest->sets[j];
+            if (unlock_set(set) && set_complete(save,set,index,include_queue))
+                return "这是解锁隐藏任务所需的最后一项，请正常承接并结算";
+        }
+    }
+    return 0;
+}
+
+static void register_sets(W save,unsigned index) {
+    const QuestProgress *quest=&progression[index];
+    for (unsigned j=0;j<sizeof(quest->sets) && quest->sets[j]!=NO_SET;j++) {
+        unsigned set=quest->sets[j];
+        if (unlock_set(set) || get_bit(save,SET_BITS,set) || !set_complete(save,set,0,false)) continue;
+        put_bit(save,SET_BITS,set);
+        put_bit(save,SET_NEW_BITS,set);
+        put_bit(save,SET_NOTICE_BITS,set);
+        forge_log(1,"[quest-batch] quest set %u registered (quest %u)",set,quest->id);
+    }
 }
 
 typedef struct { uint16_t id,qty; } Item;
@@ -175,7 +225,10 @@ static bool fits(Rewards *drops,W save,W box) {
 
 static const char *settle(W ui,W id,bool *waiting) {
     W save=GLOBAL(SAVE),box=GLOBAL(BOX),data=record(id);
-    if (!box || !data || !known(id)) return "任务资料不可用";
+    unsigned index=progress_index(save,id);
+    const char *reason=protection(save,index,false);
+    if (reason) return reason;
+    if (!box || !data) return "任务资料不可用";
     Rewards drops={0};
     enum RollState state=roll(id,data,&drops);
     if (state==LOADING) { *waiting=true; return 0; }
@@ -192,11 +245,12 @@ static const char *settle(W ui,W id,bool *waiting) {
             it.qty-=n;
         }
     }
-    FUNC(0x523f30)(save+1068,id,1,0);
-    FUNC(0x523e44)(save+1068,id,1,0);
+    FUNC(0x523f30)(save+CLEAR_BITS,id,1,0);
+    FUNC(0x523e44)(save+CLEAR_BITS,id,1,0);
+    register_sets(save,index);
     for (unsigned i=0;i<PAGE_ROWS;i++) {
         W visible=U32(ui,72+i*4);
-        if (visible) U8(ui,4496+i)=FUNC(0x523da4)(save+1068,visible,0,0)!=0;
+        if (visible) U8(ui,4496+i)=FUNC(0x523da4)(save+CLEAR_BITS,visible,0,0)!=0;
     }
     forge_log(1,"[quest-batch] quest %u complete, %u material units",id,total);
     return 0;
@@ -239,8 +293,19 @@ static W update(W ui,W b,W c,W d) {
             W id=U32(ui,72+row*4);
             int index=selected(id);
             if (index>=0) remove_at((unsigned)index);
-            else if (count<CAPACITY && known(id)) queue[count++]=id;
-            else { sound(3); return 0; }
+            else {
+                W save=GLOBAL(SAVE);
+                const char *reason=protection(save,progress_index(save,id),true);
+                if (reason) {
+                    snprintf(message,sizeof(message),"%s。",reason);
+                    forge_log(1,"[quest-batch] quest %u blocked: %s",id,reason);
+                    sound(3);
+                    if (dialog(3)) mode=NOTICE;
+                    return 0;
+                }
+                if (count==CAPACITY) { sound(3); return 0; }
+                queue[count++]=id;
+            }
             sound(1);
             return 0;
         }
